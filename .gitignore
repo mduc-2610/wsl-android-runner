@@ -1,0 +1,7 @@
+.env.local
+*.apk
+*.apks
+*.aab
+.DS_Store
+**/__pycache__/
+**/decompiled

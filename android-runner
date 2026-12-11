@@ -1,0 +1,353 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="$ROOT_DIR/.env"
+COMPOSE_FILE="$ROOT_DIR/compose.yaml"
+
+if [[ -f "$ENV_FILE" ]]; then
+  # shellcheck disable=SC1090
+  set -a; source "$ENV_FILE"; set +a
+fi
+
+ADB_BIN="${ADB_BIN:-adb}"
+ADB_PORT="${ADB_PORT:-5555}"
+ADB_TARGET="127.0.0.1:${ADB_PORT}"
+SCRCPY_PATH="${SCRCPY_PATH:-}"
+ANDROID_APP_DATA_PATH="${ANDROID_APP_DATA_PATH:-/data/user/0/com.kaiqigu.cjyxyn.kvsdk.offline/files/superhero_userdata}"
+ANDROID_MIRROR_PATH="${ANDROID_MIRROR_PATH:-$ROOT_DIR/data/superhero_userdata}"
+
+compose() {
+  docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" --project-directory "$ROOT_DIR" "$@"
+}
+
+usage() {
+  cat <<USAGE
+Android Runner for WSL2 / ReDroid
+
+Usage:
+  ./android-runner start                  Start Android container and wait for ADB
+  ./android-runner stop                   Stop container (keeps Android data volume)
+  ./android-runner status                 Show container and ADB status
+  ./android-runner logs [-f]              Show Android container logs
+  ./android-runner connect                Connect WSL ADB to Android
+  ./android-runner install <file.apk|file.xapk>
+                                           Install or replace an APK/XAPK
+  ./android-runner launch <package>       Launch an installed app by package name
+  ./android-runner mirror-data            Copy app data from Android to the project
+  ./android-runner gui                    Open the Android screen in Windows scrcpy
+  ./android-runner run <file.apk|file.xapk>
+                                           Start, install, launch, then open GUI
+  ./android-runner reset-data             REMOVE Android data volume (destructive)
+
+Environment:
+  ADB_PORT       Host ADB port (default: 5555)
+  ANDROID_APP_DATA_PATH  Android app-private folder to copy
+  ANDROID_MIRROR_PATH    Host destination for mirror-data
+  SCRCPY_PATH    Optional full Windows path to scrcpy.exe
+USAGE
+}
+
+need_command() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "Missing command: $1" >&2
+    exit 127
+  }
+}
+
+need_compose() {
+  need_command docker
+  docker compose version >/dev/null 2>&1 || {
+    echo "Docker Compose v2 is required (docker compose)." >&2
+    exit 1
+  }
+}
+
+need_adb() {
+  need_command "$ADB_BIN"
+}
+
+adb_cmd() {
+  "$ADB_BIN" -s "$ADB_TARGET" "$@"
+}
+
+wait_for_android() {
+  need_adb
+  local attempt state=""
+  echo "Waiting for ADB device at $ADB_TARGET ..."
+  for attempt in $(seq 1 90); do
+    "$ADB_BIN" connect "$ADB_TARGET" >/dev/null 2>&1 || true
+    state=$("$ADB_BIN" -s "$ADB_TARGET" get-state 2>/dev/null || true)
+    if [[ "$state" == "device" ]]; then
+      local boot=""
+      boot=$(adb_cmd shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+      if [[ "$boot" == "1" ]]; then
+        echo "Android is ready."
+        local abis=""
+        abis=$(adb_cmd shell getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r' || true)
+        echo "Android ABI list: ${abis:-unknown}"
+        if [[ ",$abis," != *,x86,* && ",$abis," != *,x86_64,* ]]; then
+          echo "WARNING: Android did not report x86/x86_64 ABI. Check the selected image and APK requirements." >&2
+        fi
+        return 0
+      fi
+    fi
+    sleep 2
+  done
+  echo "Android did not become ready within 180 seconds." >&2
+  echo "Inspect logs with: ./android-runner logs" >&2
+  return 1
+}
+
+start_android() {
+  need_compose
+  compose up -d
+  wait_for_android
+}
+
+check_apk() {
+  local apk="$1"
+  [[ -f "$apk" ]] || { echo "APK not found: $apk" >&2; return 1; }
+  [[ "${apk,,}" == *.apk ]] || { echo "Input must be an .apk file" >&2; return 1; }
+  need_command unzip
+  need_command aapt
+
+  local package abi_dirs
+  package=$(aapt dump badging "$apk" 2>/dev/null | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)
+  [[ -n "$package" ]] || { echo "Could not read package name from APK (aapt dump badging failed)." >&2; return 1; }
+
+  abi_dirs=$(unzip -Z1 "$apk" 2>/dev/null | awk -F/ '$1 == "lib" && NF >= 3 { print $2 }' | sort -u | tr '\n' ' ')
+  echo "APK package: $package"
+  if [[ -z "$abi_dirs" ]]; then
+    echo "APK native ABI: no lib/<abi>/ entries (likely Java/Kotlin-only or dynamically delivered native code)"
+  else
+    echo "APK native ABI(s): $abi_dirs"
+    if [[ "$abi_dirs" != *x86* && "$abi_dirs" != *x86_64* ]]; then
+      echo "WARNING: APK has no x86/x86_64 native library directory. ARM translation may be attempted by the image, but this project targets x86 APKs." >&2
+    fi
+  fi
+  printf '%s\n' "$package"
+}
+
+check_xapk() (
+  local xapk="$1"
+  [[ -f "$xapk" ]] || { echo "XAPK not found: $xapk" >&2; return 1; }
+  [[ "${xapk,,}" == *.xapk ]] || { echo "Input must be an .xapk file" >&2; return 1; }
+  need_command unzip
+  need_command aapt
+  unzip -tq "$xapk" >/dev/null || { echo "Invalid XAPK archive: $xapk" >&2; return 1; }
+
+  local temp_dir entry apk_index=0 package="" abi_dirs=""
+  local -a apk_abi_dirs=()
+  local -a entries=() apk_files=()
+  temp_dir=$(mktemp -d)
+  trap 'rm -rf -- "$temp_dir"' EXIT
+  mapfile -t entries < <(unzip -Z1 "$xapk")
+  for entry in "${entries[@]}"; do
+    [[ "${entry,,}" == *.apk ]] || continue
+    local extracted_apk="$temp_dir/apk-$apk_index.apk"
+    unzip -p "$xapk" "$entry" > "$extracted_apk" || {
+      echo "Could not extract APK from XAPK: $entry" >&2
+      return 1
+    }
+    apk_files+=("$extracted_apk")
+    if [[ -z "$package" ]]; then
+      package=$(aapt dump badging "$extracted_apk" 2>/dev/null | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)
+    fi
+    mapfile -t current_abi_dirs < <(unzip -Z1 "$extracted_apk" 2>/dev/null | awk -F/ '$1 == "lib" && NF >= 3 { print $2 }')
+    apk_abi_dirs+=("${current_abi_dirs[@]}")
+    ((apk_index += 1))
+  done
+  [[ ${#apk_files[@]} -gt 0 ]] || { echo "XAPK contains no APK files: $xapk" >&2; return 1; }
+  [[ -n "$package" ]] || { echo "Could not read package name from XAPK APKs (aapt dump badging failed)." >&2; return 1; }
+
+  abi_dirs=$(printf '%s\n' "${apk_abi_dirs[@]}" | sed '/^$/d' | sort -u | tr '\n' ' ')
+  echo "XAPK package: $package"
+  echo "XAPK APK files: ${#apk_files[@]}"
+  if [[ -z "$abi_dirs" ]]; then
+    echo "XAPK native ABI: no lib/<abi>/ entries (likely Java/Kotlin-only or dynamically delivered native code)"
+  else
+    echo "XAPK native ABI(s): $abi_dirs"
+    if [[ "$abi_dirs" != *x86* && "$abi_dirs" != *x86_64* ]]; then
+      echo "WARNING: XAPK has no x86/x86_64 native library directory. ARM translation may be attempted by the image, but this project targets x86 APKs." >&2
+    fi
+  fi
+  printf '%s\n' "$package"
+)
+
+install_apk() {
+  local apk="$1"
+  check_apk "$apk" >/dev/null
+  adb_cmd install -r "$apk"
+}
+
+install_xapk() (
+  local xapk="$1"
+  local temp_dir entry apk_index=0 obb_index=0 package
+  package=$(check_xapk "$xapk" | tail -n 1)
+  local -a entries=() apk_files=() obb_files=() obb_names=()
+  temp_dir=$(mktemp -d)
+  trap 'rm -rf -- "$temp_dir"' EXIT
+  mapfile -t entries < <(unzip -Z1 "$xapk")
+  for entry in "${entries[@]}"; do
+    if [[ "${entry,,}" == *.apk ]]; then
+      local extracted_apk="$temp_dir/apk-$apk_index.apk"
+      unzip -p "$xapk" "$entry" > "$extracted_apk" || {
+        echo "Could not extract APK from XAPK: $entry" >&2
+        return 1
+      }
+      apk_files+=("$extracted_apk")
+      ((apk_index += 1))
+    elif [[ "${entry,,}" == *.obb ]]; then
+      local extracted_obb="$temp_dir/obb-$obb_index.obb"
+      unzip -p "$xapk" "$entry" > "$extracted_obb" || {
+        echo "Could not extract OBB from XAPK: $entry" >&2
+        return 1
+      }
+      obb_files+=("$extracted_obb")
+      obb_names+=("${entry##*/}")
+      ((obb_index += 1))
+    fi
+  done
+  [[ ${#apk_files[@]} -gt 0 ]] || { echo "XAPK contains no APK files: $xapk" >&2; return 1; }
+  adb_cmd install-multiple -r "${apk_files[@]}"
+
+  if [[ ${#obb_files[@]} -gt 0 ]]; then
+    adb_cmd shell mkdir -p "/sdcard/Android/obb/$package"
+    for obb_index in "${!obb_files[@]}"; do
+      adb_cmd push "${obb_files[$obb_index]}" "/sdcard/Android/obb/$package/${obb_names[$obb_index]}"
+    done
+  fi
+)
+
+install_file() {
+  local file="$1"
+  case "${file,,}" in
+    *.apk) install_apk "$file" ;;
+    *.xapk) install_xapk "$file" ;;
+    *) echo "Input must be an .apk or .xapk file" >&2; return 1 ;;
+  esac
+}
+
+package_for_file() {
+  case "${1,,}" in
+    *.apk) check_apk "$1" ;;
+    *.xapk) check_xapk "$1" ;;
+    *) echo "Input must be an .apk or .xapk file" >&2; return 1 ;;
+  esac
+}
+
+launch_package() {
+  local package="$1"
+  [[ -n "$package" ]] || { echo "Package name is required" >&2; return 1; }
+  echo "Launching $package ..."
+  adb_cmd shell monkey -p "$package" -c android.intent.category.LAUNCHER 1
+}
+
+open_gui() {
+  need_command powershell.exe
+  local ps_script
+  ps_script="$(wslpath -w "$ROOT_DIR/scripts/open-gui.ps1")"
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$ps_script" \
+    -Device "$ADB_TARGET" -ScrcpyPath "$SCRCPY_PATH"
+}
+
+mirror_app_data() {
+  need_command docker
+  local container="${ANDROID_CONTAINER_NAME:-android-runner}"
+  local running
+
+  running=$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null) || {
+    echo "Android container is not available: $container" >&2
+    return 1
+  }
+  [[ "$running" == "true" ]] || {
+    echo "Android container is not running: $container" >&2
+    return 1
+  }
+  docker exec --user 0 "$container" test -d "$ANDROID_APP_DATA_PATH" || {
+    echo "Android app data folder not found: $ANDROID_APP_DATA_PATH" >&2
+    return 1
+  }
+
+  mkdir -p "$ANDROID_MIRROR_PATH"
+  docker cp "$container:$ANDROID_APP_DATA_PATH/." "$ANDROID_MIRROR_PATH/"
+  echo "Copied Android app data to: $ANDROID_MIRROR_PATH"
+}
+
+main() {
+  local command="${1:-help}"
+  if [[ $# -gt 0 ]]; then shift; fi
+
+  case "$command" in
+    start)
+      start_android
+      ;;
+    stop)
+      need_compose
+      compose stop
+      ;;
+    status)
+      need_compose
+      compose ps
+      if command -v "$ADB_BIN" >/dev/null 2>&1; then
+        "$ADB_BIN" devices -l
+      else
+        echo "ADB is not installed in this WSL distro."
+      fi
+      ;;
+    logs)
+      need_compose
+      compose logs "$@" android
+      ;;
+    connect)
+      need_adb
+      "$ADB_BIN" connect "$ADB_TARGET"
+      ;;
+    install)
+      [[ $# -eq 1 ]] || { usage; exit 2; }
+      need_adb
+      install_file "$1"
+      ;;
+    launch)
+      [[ $# -eq 1 ]] || { usage; exit 2; }
+      need_adb
+      launch_package "$1"
+      ;;
+    mirror-data)
+      [[ $# -eq 0 ]] || { usage; exit 2; }
+      mirror_app_data
+      ;;
+    gui)
+      need_adb
+      "$ADB_BIN" connect "$ADB_TARGET" >/dev/null
+      open_gui
+      ;;
+    run)
+      [[ $# -eq 1 ]] || { usage; exit 2; }
+      local file="$1" package
+      package=$(package_for_file "$file" | tail -n 1)
+      start_android
+      install_file "$file"
+      launch_package "$package"
+      open_gui
+      ;;
+    reset-data)
+      need_compose
+      echo "WARNING: this removes all Android user data and installed apps in the persistent volume."
+      read -r -p "Type RESET to continue: " answer
+      [[ "$answer" == "RESET" ]] || { echo "Cancelled."; exit 1; }
+      compose down
+      docker volume rm "${ANDROID_DATA_VOLUME:-android-runner-data}"
+      ;;
+    help|-h|--help)
+      usage
+      ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"

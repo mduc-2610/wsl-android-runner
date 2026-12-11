@@ -1,0 +1,28 @@
+{
+  "servers": {
+    "raa": {
+      "type": "stdio",
+      "command": "${workspaceFolder}/decompiled/SAHHT-1.4.5/.venv/bin/python",
+      "args": [
+        "-m",
+        "raa.cli.main",
+        "--workspace",
+        "${workspaceFolder}/decompiled/SAHHT-1.4.5/.raa-workspace",
+        "--profile",
+        "minimal",
+        "serve",
+        "mcp"
+      ],
+      "env": {
+        "RAA_PROFILE": "minimal",
+        "RAA_ENGINE_EXECUTION_ENABLED": "false",
+        "RAA_SETUP_AUTO_LAUNCH": "false",
+        "RAA_MCP_MESH_ENABLED": "false",
+        "RAA_MCP_MESH_AUTO_DISCOVERY": "false",
+        "RAA_SELF_EVOLVING_ENABLED": "false",
+        "RAA_ADMIN_ENABLED": "false",
+        "RAA_ALLOWED_INPUT_ROOTS": "[\"${workspaceFolder}/apks\"]"
+      }
+    }
+  }
+}

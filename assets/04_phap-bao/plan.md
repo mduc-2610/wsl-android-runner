@@ -1,0 +1,16 @@
+/cas Your automation script now inside bluestack with port 5556
+- As you can see from the image the right side is the list of "Pháp bảo"
+- This is considered the max of a "Pháp Bảo"
+    - Red +20 5 star
+- Your flow is 
+    - First step
+        - find on 5 item inside current visible list if  max  
+        -  scroll down to next 5 item 
+    - Second step
+        - CLick on unmax item
+        - To be max click on the button "Tu luyện"
+        - This will open a dialog with a button locate bottom left of the dialog as you can see recursive this step until the dialog close thiss item will be max 
+            - click on this button 
+            - click "Xác nhận"
+    - Final 
+        -  the list from right side reset to the top then you need to scroll until find unmax item and back to first Step

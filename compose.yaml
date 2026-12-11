@@ -1,0 +1,22 @@
+services:
+  android:
+    image: ${ANDROID_IMAGE:-redroid/redroid:14.0.0-latest}
+    platform: linux/amd64
+    container_name: ${ANDROID_CONTAINER_NAME:-android-runner}
+    privileged: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${ADB_PORT:-5555}:5555"
+    volumes:
+      - android-data:/data
+    command:
+      - androidboot.redroid_width=${ANDROID_WIDTH:-1080}
+      - androidboot.redroid_height=${ANDROID_HEIGHT:-1920}
+      - androidboot.redroid_dpi=${ANDROID_DPI:-320}
+      - androidboot.redroid_fps=${ANDROID_FPS:-30}
+      - androidboot.redroid_gpu_mode=guest
+      - androidboot.use_memfd=1
+
+volumes:
+  android-data:
+    name: ${ANDROID_DATA_VOLUME:-android-runner-data}
